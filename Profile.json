@@ -1,5 +1,6 @@
 {
     "Process": "StarRail",
     "Window": "InControl",
-    "ReadyAfterMs": 450
+    "CheckAtMs": [200, 500, 1000],
+    "SendDelayMs": 100
 }

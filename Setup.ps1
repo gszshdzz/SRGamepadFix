@@ -27,7 +27,16 @@ if ($Mode -eq 'Uninstall') {
 
 if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing $source" }
 $config = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Profile.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-if ($config.ReadyAfterMs -notmatch '\A([1-9]\d{1,2}|1\d{3}|2000)\z') { throw 'ReadyAfterMs must be 10-2000.' }
+$checks = $config.CheckAtMs
+if ($checks.Count -ne 3) { throw 'CheckAtMs must contain three times.' }
+$previous = 0
+foreach ($ms in $checks) {
+    if ($ms -notmatch '\A[1-9][0-9]{0,3}\z' -or [int]$ms -le $previous -or [int]$ms -gt 2000) {
+        throw 'CheckAtMs must be increasing integers in 1-2000.'
+    }
+    $previous = [int]$ms
+}
+if ($config.SendDelayMs -notmatch '\A([1-9][0-9]{0,2}|1000)\z') { throw 'SendDelayMs must be 1-1000.' }
 foreach ($value in $config.Process,$config.Window) {
     if ($value -isnot [string] -or $value -notmatch '\A[\w .-]{1,128}\z') { throw 'Invalid process or window class.' }
 }
@@ -85,7 +94,7 @@ $trigger = $task.Triggers.Create(0) # Event
 $trigger.Subscription = "<QueryList><Query Id='0' Path='$log'><Select Path='$log'>$xml</Select></Query></QueryList>"
 $action = $task.Actions.Create(0) # Exec
 $action.Path = $exe
-$action.Arguments = '"{0}" "{1}" {2} {3} {4} {5}' -f $config.Process,$config.Window,$id.Split('\')[1],$selected.Model,$id.Split('\')[-1],$config.ReadyAfterMs
+$action.Arguments = '"{0}" "{1}" {2} {3} {4} {5} {6}' -f $config.Process,$config.Window,$id.Split('\')[1],$selected.Model,$id.Split('\')[-1],($checks -join ','),$config.SendDelayMs
 $null = $root.RegisterTaskDefinition($name, $task, 1, $user.User.Value, $null, 3) # Validate only
 if ($Mode -eq 'Check') {
     $hit = Get-WinEvent -FilterXml ([xml]$trigger.Subscription) -MaxEvents 1 -ErrorAction SilentlyContinue

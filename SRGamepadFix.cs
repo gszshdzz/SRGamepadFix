@@ -5,7 +5,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Forms;
 
-[assembly: System.Reflection.AssemblyVersion("0.1.0.0")]
+[assembly: System.Reflection.AssemblyVersion("0.1.1.0")]
 
 static class SRGamepadFix
 {
@@ -104,10 +104,48 @@ static class SRGamepadFix
             ? 0 : (Marshal.GetLastWin32Error() == 5 ? 5 : 4);
     }
 
-    static void ShowResult(int result, long deadline)
+    static long Now() { return DateTime.UtcNow.ToFileTimeUtc(); }
+
+    static long WaitForReady(long removed, int[] checks, int delay, Func<bool> ready)
+    {
+        for (int i = 0; i < checks.Length; i++) {
+            long elapsed = (Now() - removed) / TimeSpan.TicksPerMillisecond;
+            // A late task start needs only one check for all elapsed slots.
+            if (i + 1 < checks.Length && elapsed >= checks[i + 1]) continue;
+            if (elapsed < checks[i]) System.Threading.Thread.Sleep(checks[i] - (int)elapsed);
+            if (!ready()) continue;
+            long detected = Now();
+            System.Threading.Thread.Sleep(delay);
+            return detected;
+        }
+        return 0;
+    }
+
+    static int Probe(string device, string model, int standby, long removed, out long arrived, out string path)
+    {
+        arrived = 0;
+        path = null;
+        try {
+            int usb = Locate(device);
+            arrived = Time(usb, 102);
+            if (arrived < removed || arrived - removed > TimeSpan.TicksPerSecond * 2 ||
+                Now() < arrived || !Strings(standby, 37).Intersect(Strings(usb, 37)).Any()) return 2;
+            var caps = new byte[20];
+            if (Enumerable.Range(0, 4).Count(i => XInputGetCapabilities(i, 1, caps) == 0) != 1) return 3;
+            path = PadPath(usb, model);
+            return path == null ? 3 : 0;
+        } catch (InvalidOperationException) {
+            // USB nodes, children and interface properties may appear at different times.
+            return 2;
+        }
+    }
+
+    static void ShowResult(int result, long deadline, long detectedMs, long sentMs)
     {
         using (var icon = new NotifyIcon { Icon = System.Drawing.SystemIcons.Information, Visible = true }) {
-            icon.ShowBalloonTip(2000, "SRGamepadFix", result == 0 ? "已补发手柄接入通知" : "手柄接入通知发送失败",
+            string status = result == 0 ? "已补发手柄接入通知" : "手柄接入通知发送失败";
+            string timing = String.Format("检测到手柄 {0} ms，尝试发送 {1} ms（从退出待机起）", detectedMs, sentMs);
+            icon.ShowBalloonTip(2000, "SRGamepadFix", status + Environment.NewLine + timing,
                 result == 0 ? ToolTipIcon.Info : ToolTipIcon.Warning);
             // Keep the icon alive and let the task's IgnoreNew policy absorb duplicates.
             long ms = (deadline - DateTime.UtcNow.ToFileTimeUtc()) / TimeSpan.TicksPerMillisecond + 1;
@@ -118,8 +156,14 @@ static class SRGamepadFix
     static int Main(string[] args)
     {
         try {
-            int readyMs;
-            if (args.Length != 6 || args.Any(String.IsNullOrWhiteSpace) || !int.TryParse(args[5], out readyMs) || readyMs < 10 || readyMs > 2000) return 2;
+            int delay;
+            if (args.Length != 7 || args.Any(String.IsNullOrWhiteSpace) || !int.TryParse(args[6], out delay) || delay < 1 || delay > 1000) return 2;
+            string[] slots = args[5].Split(',');
+            if (slots.Length != 3) return 2;
+            int[] checks = new int[slots.Length];
+            for (int i = 0; i < checks.Length; i++) {
+                if (!int.TryParse(slots[i], out checks[i]) || checks[i] > 2000 || checks[i] <= (i == 0 ? 0 : checks[i - 1])) return 2;
+            }
             string process = args[0], windowClass = args[1], receiver = args[2], model = args[3], port = args[4];
             IntPtr main = GetForegroundWindow();
             int pid = Owner(main);
@@ -128,25 +172,25 @@ static class SRGamepadFix
                 if (!String.Equals(game.ProcessName, process, StringComparison.OrdinalIgnoreCase) || game.MainWindowHandle != main) return 1;
                 int standby = Locate(@"USB\" + receiver + "\\" + port, 1); // include disconnected nodes
                 long removed = Time(standby, 103);
-                long elapsed = (DateTime.UtcNow.ToFileTimeUtc() - removed) / TimeSpan.TicksPerMillisecond;
+                long elapsed = (Now() - removed) / TimeSpan.TicksPerMillisecond;
                 if (elapsed < 0 || elapsed > 5000 || game.StartTime.ToFileTimeUtc() >= removed) return 2;
-                if (elapsed < readyMs) System.Threading.Thread.Sleep(readyMs - (int)elapsed);
-                int usb = Locate(@"USB\" + model + "\\" + port);
-                long arrived = Time(usb, 102);
+                string device = @"USB\" + model + "\\" + port, path = null;
+                long arrived = 0;
+                int probeResult = 2;
+                long detected = WaitForReady(removed, checks, delay, delegate {
+                    probeResult = Probe(device, model, standby, removed, out arrived, out path);
+                    return probeResult == 0;
+                });
+                if (detected == 0) return probeResult;
                 long deadline = arrived + 3 * TimeSpan.TicksPerSecond;
-                long now = DateTime.UtcNow.ToFileTimeUtc();
-                if (arrived < removed || arrived - removed > TimeSpan.TicksPerSecond * 2 ||
-                    now < arrived || now >= deadline || !Strings(standby, 37).Intersect(Strings(usb, 37)).Any()) return 2;
-
+                if (Time(standby, 103) != removed || Time(Locate(device), 102) != arrived) return 3;
                 IntPtr target = Target(pid, windowClass);
                 if (target == IntPtr.Zero || target == main) return 1;
-                var caps = new byte[20];
-                if (Enumerable.Range(0, 4).Count(i => XInputGetCapabilities(i, 1, caps) == 0) != 1) return 3;
-                string path = PadPath(usb, model);
-                if (path == null || Time(usb, 102) != arrived) return 3;
                 if (game.HasExited || GetForegroundWindow() != main || Owner(target) != pid) return 1;
+                long sent = Now();
+                if (sent < arrived || sent >= deadline) return 2;
                 int result = Notify(target, path);
-                ShowResult(result, deadline);
+                ShowResult(result, deadline, (detected - removed) / TimeSpan.TicksPerMillisecond, (sent - removed) / TimeSpan.TicksPerMillisecond);
                 return result;
             }
         } catch (InvalidOperationException) { return 2; }
